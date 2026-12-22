@@ -12,6 +12,7 @@ const rotateCounterClockwise = ({ x, y }, turns) => {
 };
 
 export const PLAYER_ORDER = Object.freeze(["red", "blue", "green", "yellow"]);
+export const PLAYER_MARKS = Object.freeze({ red: "◆", blue: "●", green: "▲", yellow: "■" });
 
 export const PLAYERS = Object.freeze({
   red: {
@@ -242,6 +243,44 @@ export function describeMove(move) {
   return `Move ${move.die} space${move.die === 1 ? "" : "s"}${destination}`;
 }
 
+// One set of paint servers per SVG. The menu preview and live board coexist.
+function tabletopPaint(defs, prefix, styles) {
+  function paint(name, radial, attrs, stops) {
+    const id = prefix + "finish-" + name;
+    const gradient = svgElement(radial ? "radialGradient" : "linearGradient", { id, ...attrs });
+    for (const [offset, color, opacity = 1] of stops) {
+      gradient.append(svgElement("stop", { offset, "stop-color": color, "stop-opacity": opacity }));
+    }
+    defs.append(gradient);
+    styles.push("--finish-" + name + ":url(#" + id + ")");
+  }
+  const diagonal = { x1: "18%", y1: "0%", x2: "80%", y2: "100%" };
+  paint("edge", false, diagonal, [[0, "#fff8d8"], [.45, "#b58144"], [.52, "#e9c68b"], [1, "#714725"]]);
+  paint("maple", false, diagonal, [[0, "#fff6df"], [.42, "#f6e4be"], [.7, "#f9ebd1"], [1, "#ecd1a3"]]);
+  paint("well", false, diagonal, [[0, "#372118"], [.29, "#775336"], [.72, "#c89f6d"], [1, "#ffe5b3"]]);
+  paint("night", false, diagonal, [[0, "#080f10"], [.42, "#152622"], [1, "#56746a"]]);
+  paint("shade", true, {}, [[0, "#150c05", .78], [.6, "#201006", .48], [1, "#201006", 0]]);
+  paint("glint", false, diagonal, [[0, "#fff", .94], [1, "#fff", .08]]);
+  for (const color of PLAYER_ORDER) {
+    const player = PLAYERS[color];
+    paint(color, true, { cx: ".36", cy: ".26", r: ".77" }, [
+      [0, "#fff"], [.2, player.color], [.6, player.darkColor], [.81, "#171221"], [1, player.color],
+    ]);
+  }
+  const id = prefix + "wood-grain";
+  const grain = svgElement("pattern", { id, patternUnits: "userSpaceOnUse", width: 1000, height: 160 });
+  for (let i = 0; i < 19; i++) {
+    const y = i * 8 + 5;
+    const wave = 6 * Math.cos(i * .65);
+    grain.append(svgElement("path", {
+      d: "M0 " + y + " q150 " + wave + " 300 0 t300 0 q220 " + -wave + " 400 0",
+      fill: "none", stroke: i % 3 ? "#4d2208" : "#fff", "stroke-width": i % 4 ? 1 : 2,
+    }));
+  }
+  defs.append(grain);
+  styles.push("--finish-grain:url(#" + id + ")");
+}
+
 function drawRoutes(svg) {
   const routes = svgElement("g", { class: "board-routes", "aria-hidden": "true" });
   routes.append(svgElement("polyline", {
@@ -250,6 +289,10 @@ function drawRoutes(svg) {
   }));
 
   for (const color of PLAYER_ORDER) {
+    routes.append(svgElement("polyline", {
+      class: "home-inlay", points: points(HOME_POSITIONS[color]),
+      style: "--player-color:" + PLAYERS[color].color,
+    }));
     routes.append(svgElement("polyline", {
       class: "route-line route-line--home",
       points: points([PLAYERS[color].homeEntrance, ...HOME_POSITIONS[color]]),
@@ -280,13 +323,13 @@ function drawPlayerZones(svg, state) {
       class: "base-tray",
       cx: player.baseCenter.x,
       cy: player.baseCenter.y,
-      r: 78,
+      r: 84,
     }));
 
     const label = svgElement("text", {
       class: "base-label",
       x: player.baseCenter.x,
-      y: player.baseCenter.y - 90,
+      y: player.baseCenter.y - 99,
       "text-anchor": "middle",
     });
     const name = state.playerNames[color];
@@ -295,16 +338,37 @@ function drawPlayerZones(svg, state) {
       label.setAttribute("textLength", "200");
       label.setAttribute("lengthAdjust", "spacingAndGlyphs");
     }
-    zone.append(label);
+    const emblem = svgElement("text", {
+      x: player.baseCenter.x, y: player.baseCenter.y + 120,
+      class: "seat-emblem", "text-anchor": "middle",
+    });
+    emblem.textContent = PLAYER_MARKS[color];
+    zone.append(label, emblem);
     zones.append(zone);
   }
 
   svg.append(zones);
 }
 
-function setPathPreview(svg, path, active) {
-  for (const id of path ?? []) {
-    svg.querySelector?.(`[data-hole-id="${id}"]`)?.classList?.toggle("is-path-preview", active);
+export function previewRoute(container, destination) {
+  for (const route of container.querySelectorAll("[data-route]")) {
+    route.classList.toggle("is-emphasized", route.dataset.route === destination);
+    route.classList.toggle("is-muted-route", Boolean(destination && route.dataset.route !== destination));
+  }
+}
+
+function drawMoveRoutes(svg, state) {
+  if (!state.origin) return;
+  for (const id of state.legalDestinationIds) {
+    const path = state.destinationPaths[id];
+    if (!path?.length) continue;
+    const route = svgElement("g", {
+      class: "move-route", "data-route": id, "aria-hidden": "true",
+    });
+    for (const className of ["route-edge", "route-trace"]) {
+      route.append(svgElement("polyline", { class: className, points: points([state.origin, ...path]) }));
+    }
+    svg.append(route);
   }
 }
 
@@ -358,12 +422,16 @@ function drawHoles(svg, state) {
           state.onDestinationSelect(hole.id);
         }
       });
-      const path = state.destinationPaths[hole.id];
-      for (const [type, active] of [["mouseenter", true], ["focus", true], ["mouseleave", false], ["blur", false]]) {
-        circle.addEventListener(type, () => setPathPreview(svg, path, active));
-      }
+      circle.addEventListener("focus", () => previewRoute(svg, hole.id));
+      circle.addEventListener("blur", () => previewRoute(svg, null));
     }
 
+    if (legalDestination && !state.captureDestinations.has(hole.id)) {
+      holes.append(svgElement("path", {
+        class: "landing-diamond", d: "M0 -27L27 0 0 27 -27 0Z",
+        transform: "translate(" + hole.x + " " + hole.y + ")", "aria-hidden": "true",
+      }));
+    }
     holes.append(circle);
   }
 
@@ -384,7 +452,20 @@ function drawDestinationBadges(svg, state) {
     const label = svgElement("text", { y: 1 });
     label.textContent = dice.join("/");
     badge.append(label);
+    if (state.captureDestinations.has(id)) {
+      badge.classList.add("capture-badge");
+      const cross = svgElement("text", { x: dice.length > 1 ? -40 : -34, y: 1, class: "capture-mark" });
+      cross.textContent = "×";
+      badge.append(cross);
+    }
     badges.append(badge);
+    // Above the marble layer so tapping an occupied hole also commits a capture.
+    // Adjacent hole centers are at least 54 board units apart.
+    const target = svgElement("circle", { class: "move-target", cx: hole.x, cy: hole.y, r: 26 });
+    target.addEventListener("mouseenter", () => previewRoute(svg, id));
+    target.addEventListener("mouseleave", () => previewRoute(svg, null));
+    target.addEventListener("click", () => state.onDestinationSelect?.(id));
+    badges.append(target);
   }
   svg.append(badges);
 }
@@ -436,20 +517,34 @@ function drawMarbles(svg, marbles, state) {
       "aria-label": marble.label ?? `${state.playerNames[marble.color] ?? PLAYERS[marble.color].label} marble ${marble.number} at ${accessibleHoleName(actualPosition, state.playerNames)}`,
       "data-marble-id": marble.id,
       "data-position-id": marble.positionId,
-      style: `--player-color: ${PLAYERS[marble.color].color}; --player-dark: ${PLAYERS[marble.color].darkColor}; --move-duration: ${durationMs}ms; --capture-delay: ${captureDelayMs}ms`,
+      style: `--glass:var(--finish-${marble.color}); --player-color: ${PLAYERS[marble.color].color}; --player-dark: ${PLAYERS[marble.color].darkColor}; --move-duration: ${durationMs}ms; --capture-delay: ${captureDelayMs}ms`,
       transform: `translate(${position.x} ${position.y})`,
     });
 
     group.append(
-      svgElement("circle", { class: "marble-hit-area", r: 23 }),
+      svgElement("circle", { class: "marble-hit-area", r: 26 }),
+      svgElement("ellipse", { class: "ball-shadow", cx: 3, cy: 6, rx: 21, ry: 17 }),
       svgElement("circle", { class: "marble-focus", r: 18 }),
       svgElement("circle", { class: "marble-active-ring", r: 16 }),
       svgElement("circle", { class: "marble-disc", r: 13 }),
-      svgElement("circle", { class: "marble-shine", cx: -4, cy: -5, r: 3.5 }),
+      svgElement("ellipse", { class: "marble-shine", cx: -6, cy: -10, rx: 6, ry: 3, transform: "rotate(-32 -6 -10)" }),
+      svgElement("path", { class: "ball-reflection", d: "M2 14 Q12 13 14 3 Q10 11 2 14" }),
     );
     const number = svgElement("text", { class: "marble-number", "aria-hidden": "true", y: 1 });
     number.textContent = marble.number;
     group.append(number);
+    if (actualPosition.kind === "track" || actualPosition.kind === "center") {
+      const mark = svgElement("text", {
+        class: "piece-mark", x: -17, y: 22, "text-anchor": "middle", "aria-hidden": "true",
+      });
+      mark.textContent = PLAYER_MARKS[marble.color];
+      group.append(mark);
+    }
+    if (marble.id === state.selectedMarbleId || state.captureTargetIds.has(marble.id)) {
+      group.append(svgElement("path", {
+        class: "selection-corners", d: "M-24 -12V-24H-12 M12 -24H24V-12 M24 12V24H12 M-12 24H-24V12",
+      }));
+    }
 
     if (replaying) {
       const path = movingReplay
@@ -487,6 +582,33 @@ function drawMarbles(svg, marbles, state) {
   return replayAnimations;
 }
 
+// A separate, noninteractive map avoids covering legal moves on the live board.
+function drawReview(svg, moves) {
+  const layer = svgElement("g", { class: "review-routes", "aria-hidden": "true" });
+  const pins = [];
+  moves.forEach((move, index) => {
+    const start = HOLES_BY_ID[move.fromPositionId];
+    const end = HOLES_BY_ID[move.destinationId];
+    if (!start || !end) return;
+    const path = Array.isArray(move.path) ? move.path.filter((id) => HOLES_BY_ID[id]) : [];
+    if (path.at(-1) !== end.id) path.push(end.id);
+    const trace = points([start.id, ...path]);
+    const color = index === 0 ? "#005c51" : "#82256d";
+    layer.append(
+      svgElement("polyline", { points: trace, stroke: "white", "stroke-width": 20 }),
+      svgElement("polyline", { points: trace, stroke: color, "stroke-width": 12 }),
+      svgElement("circle", { cx: start.x, cy: start.y, r: 14, fill: "white", stroke: color, "stroke-width": 7 }),
+    );
+    const pin = svgElement("g", { transform: "translate(" + end.x + " " + end.y + ")" });
+    const number = svgElement("text", { y: 12, "text-anchor": "middle" });
+    number.textContent = index + 1;
+    pin.append(svgElement("circle", { r: 26, fill: color, stroke: "white", "stroke-width": 4 }), number);
+    pins.push(pin);
+  });
+  layer.append(...pins);
+  svg.append(layer);
+}
+
 export function renderBoard(container, options = {}) {
   const focusedMarble = document.activeElement?.getAttribute?.("data-marble-id");
   const focusedHole = document.activeElement?.getAttribute?.("data-hole-id");
@@ -497,6 +619,8 @@ export function renderBoard(container, options = {}) {
     destinationLabels: options.destinationLabels ?? {},
     destinationDice: options.destinationDice ?? {},
     destinationPaths: options.destinationPaths ?? {},
+    origin: options.marbles?.find(({ id }) => id === options.selectedMarbleId)?.positionId,
+    captureDestinations: new Set(options.captureDestinations ?? []),
     captureTargetIds: new Set(options.captureTargetIds ?? []),
     legalMarbleIds: new Set(options.legalMarbleIds ?? []),
     selectableMarbleIds: new Set(options.selectableMarbleIds ?? []),
@@ -509,7 +633,7 @@ export function renderBoard(container, options = {}) {
   };
 
   const svg = svgElement("svg", {
-    class: "game-board",
+    class: "game-board tabletop",
     viewBox: "0 0 1000 1000",
     role: "group",
     "aria-labelledby": `${state.idPrefix}board-title ${state.idPrefix}board-description`,
@@ -524,6 +648,7 @@ export function renderBoard(container, options = {}) {
   const defs = svgElement("defs");
   defs.append(shade);
   const styles = [`--board-surface-shade: url(#${shadeId})`];
+  tabletopPaint(defs, state.idPrefix, styles);
   if (PLAYERS[state.activePlayer]) {
     styles.push(`--active-player-color: ${PLAYERS[state.activePlayer].color}`, `--active-player-dark: ${PLAYERS[state.activePlayer].darkColor}`);
   }
@@ -536,20 +661,24 @@ export function renderBoard(container, options = {}) {
     title,
     description,
     defs,
+    svgElement("path", { class: "inlay-edge", d: BOARD_SURFACE_PATH }),
     svgElement("path", { class: "board-surface", d: BOARD_SURFACE_PATH }),
+    svgElement("path", { class: "grain-veil", d: BOARD_SURFACE_PATH, "aria-hidden": "true" }),
   );
 
   drawRoutes(svg);
   drawPlayerZones(svg, state);
+  drawMoveRoutes(svg, state);
   drawHoles(svg, state);
   const replayAnimations = drawMarbles(svg, options.marbles ?? [], state);
   drawDestinationBadges(svg, state);
+  if (options.review) drawReview(svg, options.review);
   container.replaceChildren(svg);
   if (focusedMarble || focusedHole) {
     const targets = container.querySelectorAll?.("[data-marble-id], [data-hole-id]") ?? [];
     [...targets].find((element) => focusedMarble
       ? element.getAttribute("data-marble-id") === focusedMarble
-      : element.getAttribute("data-hole-id") === focusedHole)?.focus({ preventScroll: true });
+      : element.getAttribute("data-hole-id") === focusedHole && element.getAttribute("tabindex") === "0")?.focus({ preventScroll: true });
   }
   (globalThis.requestAnimationFrame ?? ((callback) => callback()))(() => {
     for (const { animation, delay } of replayAnimations) {

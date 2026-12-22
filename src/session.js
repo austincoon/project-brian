@@ -1,5 +1,5 @@
 import { HOLES_BY_ID, HOME_POSITIONS, START_POSITIONS, TRACK_ORDER } from "./board.js";
-import { createGame, getLegalMoves } from "./game.js";
+import { createGame, getLegalMoves, restoreGambitTurn } from "./game.js";
 
 export const LOCAL_GAME_KEY = "project-brian-local-game";
 
@@ -15,7 +15,7 @@ export function writeStored(storage, key, value) {
 
 export function loadLocalGame(storage) {
   try {
-    const state = readStored(storage, LOCAL_GAME_KEY);
+    let state = readStored(storage, LOCAL_GAME_KEY);
     if (state?.version !== 1 || !["opening-roll", "roll", "move", "finished"].includes(state.phase)) return null;
     const template = createGame(state.players);
     const uids = template.players.map(({ uid }) => uid);
@@ -38,7 +38,7 @@ export function loadLocalGame(storage) {
     }
     const validDice = (dice) => Array.isArray(dice) && dice.length === 2 && dice.every((n) => Number.isInteger(n) && n >= 1 && n <= 6);
     if (state.phase === "move" && (!validDice(state.dice) || !Array.isArray(state.remainingDice)
-      || !state.remainingDice.length || state.remainingDice.length > 2 || !getLegalMoves(state, state.turnUid).length)) return null;
+      || !state.remainingDice.length || state.remainingDice.length > 2)) return null;
     if (state.phase === "move") {
       const dice = [...state.dice];
       for (const die of state.remainingDice) {
@@ -46,6 +46,8 @@ export function loadLocalGame(storage) {
         if (index < 0) return null;
         dice.splice(index, 1);
       }
+      state = restoreGambitTurn(state);
+      if (state.phase === "move" && !getLegalMoves(state, state.turnUid).length) return null;
     }
     if (state.phase === "opening-roll" && (!Array.isArray(state.opening?.candidateUids)
       || !state.opening.candidateUids.includes(state.turnUid) || !Number.isInteger(state.opening.round)

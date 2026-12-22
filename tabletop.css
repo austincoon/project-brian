@@ -1,0 +1,108 @@
+/* Maple and walnut. The other skins keep their own playing surfaces. */
+.board:has(.inlay-edge) { isolation: isolate; }
+html[data-theme="default"]:not([data-dark]) .board:has(.inlay-edge) {
+  background:
+    repeating-linear-gradient(3deg, transparent 0 3px, #451b0710 4px, #ffedc00a 5px 7px),
+    repeating-linear-gradient(177deg, #fff0d008 0 9px, transparent 10px 15px, #2e0d0512 16px 17px),
+    linear-gradient(125deg, #c38955, #a4683c 24%, #92522c 56%, #ac6c3d 76%, #7d4529);
+  border: 1px solid #623818;
+  box-shadow: inset 0 2px 1px #ffdda3, inset 0 0 0 4px #63341688,
+    inset 0 0 0 5px #ffd39499, inset 0 0 16px #35160788, 0 5px 0 #5a301c, 0 15px 25px #37190633;
+}
+html[data-theme="default"][data-dark] .board:has(.inlay-edge) {
+  background: repeating-linear-gradient(4deg,#0001 0 2px,#fff1 3px,transparent 4px 7px),linear-gradient(130deg,#433226,#281c17);
+  box-shadow: inset 0 0 0 3px #140e0c, inset 0 0 0 4px #b69757, 0 5px 0 #160f0a,0 15px 24px #0006;
+}
+.inlay-edge, .grain-veil, .home-inlay, .seat-emblem, .ball-shadow, .ball-reflection,
+.landing-diamond, .selection-corners { pointer-events:none; }
+.inlay-edge { fill: none; stroke: var(--finish-edge); stroke-width: 16; stroke-linejoin: round; }
+.grain-veil { fill: var(--finish-grain); opacity: .085; }
+.game-board.tabletop .board-surface { stroke-linejoin: round; }
+html[data-theme="default"]:not([data-dark]) .game-board.tabletop .board-surface {
+  fill: var(--finish-maple); stroke: #85542f; stroke-width: 3;
+}
+html[data-theme="default"][data-dark] .grain-veil { opacity: .035; }
+html[data-theme="default"] .game-board.tabletop .base-tray {
+  fill: var(--finish-maple); fill-opacity: .98; stroke: var(--finish-edge); stroke-width: 8;
+}
+html[data-theme="default"][data-dark] .game-board.tabletop .base-tray { fill: #273933; }
+html[data-theme="default"] .game-board.tabletop .is-active-player .base-tray { stroke: var(--player-color); }
+html[data-theme="default"] .game-board.tabletop .base-label {
+  fill: #fffae9; font: 700 22px system-ui,sans-serif; stroke: #482717; stroke-width: 3; paint-order: stroke;
+}
+.seat-emblem { fill: var(--player-color); stroke: #fff; stroke-width: 4; paint-order: stroke; font: bold 34px system-ui; }
+.home-board-preview .seat-emblem { display:none; }
+.home-inlay { fill: none; stroke: var(--player-color); stroke-width: 43; stroke-linecap: round; opacity: .2; }
+.game-board.tabletop .route-line--gambit { stroke-dasharray: 4 12; stroke-linecap: round; stroke-width: 4; }
+html[data-theme="default"] .game-board.tabletop .route-line--track { stroke: #84613e; stroke-width: 3; opacity: .55; }
+html[data-theme="default"][data-dark] .game-board.tabletop .route-line--track { stroke: #abc6b7; }
+.game-board.tabletop .board-hole:not(.is-legal-move,.is-start,.board-hole--center) {
+  fill: var(--finish-well); stroke: var(--finish-edge); stroke-width: 3; r: 13px;
+}
+html[data-dark] .game-board.tabletop .board-hole:not(.is-legal-move,.is-start,.board-hole--center) {
+  fill: var(--finish-night); stroke: #96a99e;
+}
+.game-board.tabletop .board-hole.board-hole--player:not(.is-legal-move,.is-start) { stroke: var(--player-color); stroke-width: 4; }
+.game-board.tabletop .board-hole.is-start:not(.is-legal-move) { r: 16px; stroke: white; stroke-width: 3; }
+.game-board.tabletop .marble .marble-disc {
+  fill: var(--glass); stroke: var(--player-dark); stroke-width: 1.6; r: 18px; transform: none;
+}
+.ball-shadow { fill: var(--finish-shade); }
+.game-board.tabletop .marble-shine { display: block; fill: var(--finish-glint); opacity: .95; }
+.ball-reflection { fill: #fff; opacity: .55; }
+.game-board.tabletop .marble-number { font: 800 20px system-ui,sans-serif; stroke-width: 3; }
+.game-board.tabletop .marble.is-legal-move .marble-focus {
+  stroke: var(--player-dark); stroke-width: 4; stroke-dasharray: 7 5; animation:none;
+}
+.game-board.tabletop .marble.is-selected .marble-focus { stroke: white; stroke-width: 4; stroke-dasharray: none; }
+.selection-corners, .landing-diamond { fill: none; stroke: var(--active-player-dark); stroke-width: 5; stroke-linecap: round; }
+.selection-corners { stroke: #fff; filter: drop-shadow(0 0 2px #111); }
+.is-capture-target .selection-corners { stroke: #b71425; filter: drop-shadow(0 0 2px white); }
+html[data-dark] .landing-diamond { stroke: #fff; }
+.game-board.tabletop .marble:focus-visible .marble-focus { stroke: #111; stroke-dasharray: none; filter: drop-shadow(0 0 3px white); }
+.game-board.tabletop .destination-badge text:not(.capture-mark) { font-size: 19px; }
+.game-board.tabletop .destination-badge rect { stroke-width: 2; }
+html[data-theme="pixel"] .tabletop .grain-veil, html[data-theme="wacky"] .tabletop .grain-veil { display: none; }
+html:is([data-theme="pixel"],[data-theme="gothic"]) .tabletop .board-hole:not(.is-start,.is-legal-move,.board-hole--center) {
+  fill: var(--finish-night);
+}
+html[data-theme="pixel"] .tabletop .board-hole:not(.board-hole--player,.is-legal-move,.board-hole--center),
+html[data-theme="gothic"] .tabletop .board-hole:not(.board-hole--player,.is-legal-move,.board-hole--center) { stroke: #f2f0eb; }
+html[data-theme="pixel"] .tabletop .inlay-edge { stroke: #222; stroke-linejoin: miter; }
+html[data-theme="gothic"] .tabletop .inlay-edge { stroke: #ae9daf; }
+html[data-theme="wacky"] .tabletop .inlay-edge { stroke: #111; }
+html:not([data-theme="default"]) .tabletop .base-label { font-size: 20px; letter-spacing: 0; }
+html:not([data-theme="default"]) .tabletop .board-hole.is-legal-move { fill: white; stroke: var(--active-player-dark); filter: none; animation: none; }
+html[data-theme="default"] .tabletop .board-hole.is-legal-move { animation: none; }
+html[data-theme="default"][data-dark] .game-board.tabletop .board-hole.board-hole--player:not(.is-legal-move,.is-start) {
+  stroke: var(--player-color); stroke-width: 5;
+}
+html[data-theme="default"][data-dark] .game-board.tabletop .route-line--gambit { stroke: #bca673; }
+.game-board.tabletop .piece-mark {
+  pointer-events: none; fill: var(--player-dark); font: 900 16px system-ui;
+  paint-order: stroke; stroke: white; stroke-width: 4;
+}
+.tabletop .is-capture-target .piece-mark, .tabletop .is-selected .piece-mark { display:none; }
+.progress-player strong .seat-mark {
+  color: var(--player-color); font: 900 1rem/1 system-ui; margin-right: .38rem;
+  -webkit-text-stroke: .5px currentColor;
+}
+#move-review {
+  width: min(94vw, 36rem, 77dvh); max-height: 94dvh; padding: 1rem; overflow-y: auto;
+  color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 1rem;
+}
+#move-review::backdrop { background: #091b1cd9; }
+#move-review header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .8rem; }
+#move-review h2 { font-size: 1.25rem; margin: 0; }
+#move-review button { min-height: 44px; }
+#review-board { width: 100%; max-width: none; padding: .25rem; }
+#review-results { font-size: .9rem; line-height: 1.5; padding-left: 1.5rem; margin: 1rem 0 0; overflow-wrap: anywhere; }
+#review-results li + li { margin-top: .4rem; }
+.review-routes { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+.review-routes text { fill: white; font: 900 36px system-ui; }
+html[data-quick-play="true"] .game-board *, html[data-quick-play="true"] .dice-roll-stage {
+  animation: none !important; transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .game-board *, .dice-roll-stage, .turn-dice *, .victory-effects * { animation: none !important; transition: none !important; }
+}

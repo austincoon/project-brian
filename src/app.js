@@ -1,4 +1,5 @@
-import { HOLES_BY_ID, PLAYER_ORDER, PLAYERS, describeMove, renderBoard } from "./board.js";
+import { blockedReason, groupDestinations, previewMove } from "./move-guide.js";
+import { previewRoute, HOLES_BY_ID, PLAYER_ORDER, PLAYER_MARKS, PLAYERS, describeMove, renderBoard } from "./board.js";
 import { chooseBotMove, normalizeBotSkill } from "./bot.js";
 import { getPlayerDiceRows, getPlayerProgress, rollDice } from "./dice.js";
 import { LOCAL_GAME_KEY, loadLocalGame, readStored, writeStored } from "./session.js";
@@ -13,6 +14,7 @@ import {
   endGame,
   gameActionKey,
   getLegalMoves,
+  restoreGambitTurn,
   startGame,
 } from "./game.js";
 import {
@@ -20,9 +22,13 @@ import {
   joinRoom,
   leaveRoom,
   signIn,
+  readRoom,
+  subscribeToPresence,
   subscribeToRoom,
   updateRoomTransaction,
 } from "./firebase.js";
+
+import { activeSeat } from "./room.js";
 
 const screens = [...document.querySelectorAll("[data-screen]")];
 const createRoomForm = document.querySelector("#create-room-form");
@@ -51,9 +57,16 @@ const mainMenuButton = document.querySelector("#main-menu-button");
 const newGameButton = document.querySelector("#new-game-button");
 const gameSidebar = document.querySelector(".game-sidebar");
 const board = document.querySelector("#board");
+const dieChoice = document.querySelector("#die-choice");
+const dieOptions = document.querySelector("#die-options");
+const gameActions = document.querySelector(".game-actions");
+const compactLayout = matchMedia("(max-width: 760px), (max-width: 1050px) and (max-height: 520px) and (orientation: landscape)");
+gameActions.open = !compactLayout.matches;
+compactLayout.addEventListener?.("change", () => { gameActions.open = !compactLayout.matches; });
 const diceRollStage = document.querySelector("#dice-roll-stage");
 const rollButton = document.querySelector("#roll-button");
 const replayMoveButton = document.querySelector("#replay-move-button");
+const reviewDialog = document.querySelector("#move-review");
 
 const endGameButton = document.querySelector("#end-game-button");
 const turnStatus = document.querySelector("#turn-status");
@@ -87,6 +100,73 @@ let firebaseUser = null;
 let onlineRoom = null;
 let onlineRoomCode = null;
 let unsubscribeRoom = null;
+let stopPresence = null;
+let roomReady = false;
+let connectedPlayers = null;
+const seenPlayers = new Set();
+const onlineResume = document.querySelector("#online-resume");
+const resumeOnlineButton = document.querySelector("#resume-online-button");
+const roomConnection = document.querySelector("#room-connection");
+const lobbyConnection = document.querySelector("#lobby-connection");
+const reconnectMessage = "Connection lost. Reconnecting automatically…";
+const resumeKey = () => "project-brian-room-" + firebaseUser.uid;
+let lastRoom = null;
+let resumeVersion = 0;
+
+function rememberRoom(code) {
+  resumeVersion++;
+  lastRoom = code;
+  writeStored(storage, resumeKey(), code);
+  onlineResume.hidden = !code;
+  document.querySelector("#online-resume-code").textContent = code ? "Online room " + code : "";
+}
+
+async function checkResume() {
+  if (!firebaseUser || !lastRoom) return;
+  const version = ++resumeVersion;
+  const code = lastRoom;
+  try {
+    const room = await readRoom(code);
+    if (version === resumeVersion) rememberRoom(activeSeat(room, firebaseUser.uid) ? code : null);
+  } catch {
+    // A temporary network error does not invalidate an existing seat.
+    if (version === resumeVersion) rememberRoom(code);
+  }
+}
+
+resumeOnlineButton.addEventListener("click", () => {
+  if (lastRoom) runOnlineAction(() => watchRoom(lastRoom));
+});
+
+function showConnections() {
+  let message = "";
+  if (onlineRoom && !roomReady) message = reconnectMessage;
+  else if (onlineRoom && connectedPlayers) {
+    const absent = sortedPlayers(onlineRoom).filter(({ uid }) =>
+      uid !== firebaseUser.uid && !isBotUid(uid) && !connectedPlayers.has(uid));
+    const missing = absent.map(({ name, uid }) =>
+      name + (seenPlayers.has(uid) ? " disconnected" : " · connection unconfirmed"));
+    if (absent.some(({ uid }) => uid === onlineRoom.hostUid && seenPlayers.has(uid))
+      && gameMode === "online" && isBotUid(gameState?.turnUid)) {
+      missing.push("NPC play is paused until the host returns.");
+    }
+    message = missing.join(" · ");
+  }
+  for (const element of [roomConnection, lobbyConnection]) {
+    element.textContent = message;
+    element.hidden = !message;
+  }
+}
+
+function stopRoomListeners() {
+  unsubscribeRoom?.();
+  stopPresence?.();
+  stopPresence = unsubscribeRoom = null;
+  connectedPlayers = null;
+  seenPlayers.clear();
+  roomReady = false;
+  clearTimeout(botTimer);
+}
 let onlineBusy = false;
 let gameMode = null;
 let gameState = null;
@@ -102,6 +182,7 @@ let lastDiceRollKey = null;
 let diceScene = null;
 let diceRollToken = 0;
 let diceRollCancel = null;
+let diceRendererUnavailable = false;
 let diceInMotion = false;
 let lastLocalPhysicalRoll = null;
 let moveUnlockDelayMs = 0;
@@ -117,8 +198,17 @@ quickPlayInput.checked = readStored(storage, "project-brian-quick-play", false) 
 document.documentElement.dataset.quickPlay = quickPlayInput.checked;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const quickMotion = () => quickPlayInput.checked || reducedMotion.matches;
+function syncMotion() {
+  document.querySelector("#motion-note").textContent = reducedMotion.matches
+    ? "System reduced motion is on. Dice and replays stay still."
+    : "Use still dice and a numbered replay map.";
+  if (quickMotion()) diceRollCancel?.(new Error("Using static dice."));
+}
+syncMotion();
+reducedMotion.addEventListener?.("change", syncMotion);
 quickPlayInput.addEventListener("change", () => {
   document.documentElement.dataset.quickPlay = quickPlayInput.checked;
+  syncMotion();
   writeStored(storage, "project-brian-quick-play", quickPlayInput.checked);
 });
 soundInput.checked = readStored(storage, "project-brian-sound", true) !== false;
@@ -164,14 +254,18 @@ settingsDialog.addEventListener("change", ({ target }) => {
 });
 
 function showScreen(name) {
+  if (name !== "game" && reviewDialog.open) reviewDialog.close();
   const changed = screens.find((screen) => !screen.hidden)?.dataset.screen !== name;
   for (const screen of screens) screen.hidden = screen.dataset.screen !== name;
-  if (name === "home") updateResume();
+  if (name !== "game" && dieChoice.open) dieChoice.close();
+  if (name === "home") { updateResume(); checkResume(); }
   if (changed) {
     const heading = document.querySelector(`[data-screen="${name}"] h1`);
     heading?.setAttribute("tabindex", "-1");
     heading?.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
+    if (name === "game" && compactLayout.matches) {
+      document.querySelector(".screen-wide").scrollIntoView?.({ block: "start" });
+    } else window.scrollTo(0, 0);
   }
 }
 
@@ -241,6 +335,7 @@ function resetDiceDisplays() {
 function setOnlineBusy(busy) {
   onlineBusy = busy;
   for (const button of [
+    resumeOnlineButton,
     createRoomForm.querySelector("button[type='submit']"),
     joinRoomForm.querySelector("button[type='submit']"),
   ]) button.disabled = busy || !firebaseUser;
@@ -298,21 +393,21 @@ function renderOnlineLobby() {
     ? "Waiting for at least one more player."
     : `${players.length} players are ready.`;
   startButton.hidden = !isHost;
-  startButton.disabled = onlineBusy || players.length < 2 || players.length > 4;
+  startButton.disabled = !roomReady || onlineBusy || players.length < 2 || players.length > 4;
   const bots = players.filter(({ uid }) => isBotUid(uid));
   addBotButton.hidden = !isHost;
-  addBotButton.disabled = onlineBusy || players.length >= 4;
+  addBotButton.disabled = !roomReady || onlineBusy || players.length >= 4;
   removeBotButton.hidden = !isHost || !bots.length;
-  removeBotButton.disabled = onlineBusy;
-  leaveButton.disabled = onlineBusy;
+  removeBotButton.disabled = !roomReady || onlineBusy;
+  leaveButton.disabled = !roomReady || onlineBusy;
 }
 
 function forgetOnlineRoom() {
   roomWatchToken += 1;
-  unsubscribeRoom?.();
-  unsubscribeRoom = null;
+  stopRoomListeners();
   onlineRoom = null;
   onlineRoomCode = null;
+  showConnections();
   if (gameMode === "online") {
     gameMode = null;
     gameState = null;
@@ -370,6 +465,8 @@ function createMoveReplay(state, move) {
     pieceId: move.pieceId,
     fromPositionId: state.pieces[move.pieceId].positionId,
     destinationId: move.destination,
+    die: move.die,
+    kind: move.kind,
     path,
     durationMs: moveAnimationDuration(path),
     forceMotion: false,
@@ -421,13 +518,18 @@ function describeLastAction() {
     case "roll":
       return `${name} rolled ${formatRoll(action.dice)}.`;
     case "no-move":
-      return `${name} rolled ${formatRoll(action.dice)} with no legal move.${action.extraTurn ? " Doubles grant another roll." : " The turn advanced."}`;
+      return [
+        name + " rolled " + formatRoll(action.dice) + ".",
+        blockedReason(gameState, action.uid, action.dice),
+        action.extraTurn ? "Doubles · Roll again." : playerName(gameState.turnUid) + " goes next.",
+      ].join(" ");
     case "move": {
       const capture = action.captureId
         ? ` ${playerName(gameState.pieces[action.captureId].ownerUid)}'s marble returned to Base.`
         : "";
       const extraTurn = gameState.phase === "roll" && gameState.turnUid === action.uid ? " Doubles — roll again!" : "";
-      return `${name}: ${describeMove(action)}.${capture}${extraTurn}`;
+      const next = gameState.phase === "roll" && !extraTurn ? " " + playerName(gameState.turnUid) + " goes next." : "";
+      return `${name}: ${describeMove(action)}.${capture}${extraTurn}${next}`;
     }
     case "ended":
       return `${name} ended the game.`;
@@ -436,12 +538,19 @@ function describeLastAction() {
   }
 }
 
-async function watchRoom(code) {
-  unsubscribeRoom?.();
+function watchRoom(code) {
+  stopRoomListeners();
+  if (onlineRoomCode !== code) onlineRoom = null;
   const watchToken = ++roomWatchToken;
   onlineRoomCode = code;
-  const stopWatching = await subscribeToRoom(code, (room) => {
+  if (!document.querySelector('[data-screen="home"]').hidden) {
+    homeError.textContent = "Connecting to room " + code + "…";
+  }
+  unsubscribeRoom = subscribeToRoom(code, (room) => {
     if (watchToken !== roomWatchToken) return;
+    const reconnecting = !roomReady;
+    roomReady = true;
+    if (lastRoom === code && !activeSeat(room, firebaseUser.uid)) rememberRoom(null);
     if (!room) {
       const wasActive = Boolean(onlineRoom);
       forgetOnlineRoom();
@@ -452,7 +561,8 @@ async function watchRoom(code) {
       return;
     }
     if (!room.players?.[firebaseUser.uid]) {
-      onlineRoom = null;
+      forgetOnlineRoom();
+      roomCodeInput.value = code;
       homeError.textContent = room.status === "waiting"
         ? "Enter your name to join this room."
         : "That game has already started.";
@@ -461,6 +571,16 @@ async function watchRoom(code) {
     }
 
     onlineRoom = room;
+    if (activeSeat(room, firebaseUser.uid) && lastRoom !== code) rememberRoom(code);
+    if (!stopPresence) {
+      stopPresence = subscribeToPresence(code, firebaseUser.uid, (members) => {
+        if (watchToken !== roomWatchToken) return;
+        connectedPlayers = members;
+        members?.forEach((uid) => seenPlayers.add(uid));
+        showConnections();
+      });
+    }
+    showConnections();
     setRoomUrl(code);
     homeError.textContent = "";
     if (room.status === "playing" && room.game) {
@@ -468,11 +588,18 @@ async function watchRoom(code) {
         returnToMainMenu();
         return;
       }
+      room.game = restoreGambitTurn(room.game);
       const previousGame = gameMode === "online" ? gameState : null;
+      if (!previousGame) {
+        activity = [];
+        lastActivityKey = null;
+        selectedMarbleId = null;
+      }
       if (previousGame && JSON.stringify(previousGame) === JSON.stringify(room.game)) {
-        if (statusMessage.startsWith("Connection lost")) { statusMessage = "Connection restored."; renderGame(); }
+        if (reconnecting) { statusMessage = "Connection restored."; renderGame(); }
         return;
       }
+      if (reviewDialog.open) reviewDialog.close();
       const action = room.game.lastAction;
       const gameId = room.restartedAt ?? room.startedAt;
       if (!previousGame) lastTurnReplay = loadTurnReplay(storage, code, gameId);
@@ -496,12 +623,14 @@ async function watchRoom(code) {
         ? finishMoveReplay(createMoveReplay(previousGame, legalMove ?? {
           pieceId: action.pieceId,
           destination: action.destination,
+          die: action.die,
+          kind: action.kind,
           path: [action.destination],
           captureId: action.captureId,
         }), room.game)
         : null;
       pendingMoveReplay = replay;
-      if (room.game.phase === "finished" && replay) holdVictory(moveAnimationTotal(replay) + 700);
+      if (room.game.phase === "finished" && replay && !quickMotion()) holdVictory(moveAnimationTotal(replay) + 700);
       if (replay && action.uid !== firebaseUser.uid) {
         const continuesRoll = previousGame.lastAction?.type === "move"
           && previousGame.lastAction.uid === action.uid;
@@ -523,15 +652,13 @@ async function watchRoom(code) {
     }
   }, () => {
     if (watchToken !== roomWatchToken) return;
-    statusMessage = "Connection lost. Check your network and retry the action.";
-    if (gameState) renderGame();
-    else {
-      homeError.textContent = statusMessage;
-      showScreen("home");
-    }
+    roomReady = false;
+    clearTimeout(botTimer);
+    showConnections();
+    if (gameMode === "online") renderGame();
+    else if (onlineRoom?.status === "waiting") renderOnlineLobby();
+    else homeError.textContent = reconnectMessage;
   });
-  if (watchToken !== roomWatchToken) stopWatching();
-  else unsubscribeRoom = stopWatching;
 }
 
 async function runOnlineAction(action, errorTarget = homeError) {
@@ -560,7 +687,7 @@ createRoomForm.addEventListener("submit", (event) => {
     onlineRoomCode = result.code;
     renderOnlineLobby();
     showScreen("lobby");
-    await watchRoom(result.code);
+    watchRoom(result.code);
   });
 });
 
@@ -573,9 +700,8 @@ joinRoomForm.addEventListener("submit", (event) => {
     const result = await joinRoom(roomCodeInput.value, new FormData(joinRoomForm).get("playerName"));
     onlineRoom = result.room;
     onlineRoomCode = result.code;
-    renderOnlineLobby();
-    showScreen("lobby");
-    await watchRoom(result.code);
+    if (result.room.status === "waiting") { renderOnlineLobby(); showScreen("lobby"); }
+    watchRoom(result.code);
   });
 });
 
@@ -711,7 +837,7 @@ function setDiceStageState(state) {
   clearTimeout(diceStageTimer);
   diceRollStage.classList.toggle("is-rolling", state === "rolling");
   diceRollStage.classList.toggle("is-settled", state === "settled");
-  if (state === "settled") diceStageTimer = setTimeout(() => setDiceStageState(null), 1000);
+  if (state === "settled") diceStageTimer = setTimeout(() => setDiceStageState(null), 280);
 }
 
 function physicalDiceRoll(player, dice, renderer = null, settled = false) {
@@ -736,8 +862,12 @@ function physicalDiceRoll(player, dice, renderer = null, settled = false) {
     const loadRenderer = renderer ? Promise.resolve(renderer) : import("./dice-scene.js");
     loadRenderer.then(({ throwDice }) => {
       if (token !== diceRollToken) return;
-      diceScene = throwDice(table, dice, (values) => {
+      diceScene = throwDice(table, dice, (values, rendered = true) => {
         if (token !== diceRollToken) return;
+        if (!rendered) {
+          reject(new Error("The dice renderer lost its WebGL context."));
+          return;
+        }
         diceRollCancel = null;
         diceInMotion = false;
         label.textContent = `${player.name} rolled ${formatRoll(values)}`;
@@ -760,6 +890,8 @@ function physicalDiceRoll(player, dice, renderer = null, settled = false) {
 
 function showStaticDice(player, dice) {
   stopPhysicalDiceRoll();
+  setDiceStageState(null);
+  diceRollStage.hidden = false;
   const label = document.createElement("strong");
   label.textContent = `${player.name} rolled ${formatRoll(dice)}`;
   const tray = document.createElement("div");
@@ -780,7 +912,7 @@ function showStaticDice(player, dice) {
 async function animateDice(player, dice, settled = false) {
   stopPhysicalDiceRoll();
   const token = diceRollToken;
-  if (quickPlayInput.checked) {
+  if (quickMotion() || diceRendererUnavailable) {
     showStaticDice(player, dice);
     if (!settled) playSound("settle");
     return;
@@ -789,10 +921,15 @@ async function animateDice(player, dice, settled = false) {
   try {
     const renderer = await import("./dice-scene.js");
     if (token !== diceRollToken) return;
+    if (quickMotion()) return showStaticDice(player, dice);
     await physicalDiceRoll(player, dice, renderer, settled);
   } catch {
     // Rendering is cosmetic: a lost WebGL context must never prevent a turn.
-    if (token === diceRollToken) showStaticDice(player, dice);
+    if (token === diceRollToken) {
+      // Do not retry a failing WebGL setup on every roll in this session.
+      if (!quickMotion()) diceRendererUnavailable = true;
+      showStaticDice(player, dice);
+    }
   }
 }
 
@@ -839,6 +976,11 @@ function renderPlayers() {
     identity.className = "progress-player";
     const name = document.createElement("strong");
     name.textContent = row.name;
+    const mark = document.createElement("span");
+    mark.className = "seat-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = PLAYER_MARKS[row.color];
+    name.prepend(mark);
     name.title = row.name;
     if (needsNpcTag(row)) {
       const tag = document.createElement("small");
@@ -887,15 +1029,15 @@ function renderPlayers() {
 
 function canControlTurn() {
   return !isBotUid(gameState?.turnUid)
-    && (gameMode === "local" || firebaseUser?.uid === gameState?.turnUid);
+    && (gameMode === "local" || (roomReady && firebaseUser?.uid === gameState?.turnUid));
 }
 
 function scheduleBotTurn() {
   clearTimeout(botTimer);
   botTimer = null;
   const player = currentPlayer();
-  const hostCanRunBot = gameMode === "local" || firebaseUser?.uid === onlineRoom?.hostUid;
-  if (settingsDialog.open || helpDialog.open || !["opening-roll", "roll", "move"].includes(gameState?.phase)) return;
+  const hostCanRunBot = gameMode === "local" || (roomReady && firebaseUser?.uid === onlineRoom?.hostUid);
+  if (settingsDialog.open || helpDialog.open || reviewDialog.open || !["opening-roll", "roll", "move"].includes(gameState?.phase)) return;
   if (!player || !isBotUid(player.uid) || !hostCanRunBot || actionLocked || replayInProgress || diceInMotion) return;
   // Moves already wait for their animation to finish, so the pause before the next action can be short.
   const delay = quickMotion() ? 350 : gameState.phase === "move" ? 650 : 850;
@@ -950,10 +1092,11 @@ function renderVictory() {
   victoryWinner.textContent = winner.name;
   victoryWinner.style.setProperty("--winner-color", PLAYERS[winner.color].color);
   victoryRestartButton.hidden = !canRestart;
-  victoryRestartButton.disabled = actionLocked;
+  victoryRestartButton.disabled = actionLocked || (gameMode === "online" && !roomReady);
   victoryMenuButton.disabled = actionLocked;
   victoryStatus.textContent = canRestart ? "" : `Waiting for ${playerName(hostUid)} to start the next game.`;
 
+  if (gameMode === "online" && !roomReady) victoryStatus.textContent = reconnectMessage;
   const players = [winner, ...gameState.players.filter(({ uid }) => uid !== winner.uid)];
   victoryStats.replaceChildren(...players.map((player) => {
     const stats = gameState.stats?.[player.uid] ?? {};
@@ -1023,8 +1166,38 @@ function marbleChoices(legalMoves) {
   ];
 }
 
-function captureNote(move) {
-  return move.captureId ? ` · Captures ${playerName(gameState.pieces[move.captureId].ownerUid)}` : "";
+function commitChoice(snapshot, move) {
+  if (snapshot !== gameState || move.pieceId !== selectedMarbleId || actionLocked ||
+      replayInProgress || diceInMotion || !canControlTurn()) return;
+  if (dieChoice.open) dieChoice.close();
+  runGameAction(() => moveSelectedMarble(move.destination, move.die));
+}
+
+function moveButton(snapshot, move, preview) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary move-choice" + (move.captureId ? " is-capture" : "");
+  button.dataset.destination = move.destination;
+  button.dataset.die = move.die;
+  button.disabled = actionLocked || replayInProgress || diceInMotion;
+  const die = document.createElement("span");
+  die.className = "move-die";
+  die.textContent = move.die;
+  die.setAttribute("aria-hidden", "true");
+  const copy = document.createElement("span");
+  const detail = document.createElement("small");
+  detail.textContent = preview.detail;
+  copy.append(document.createTextNode(preview.title), detail);
+  button.setAttribute("aria-label", "Use " + move.die + ". " + preview.title + ". " + preview.detail);
+  button.append(die, copy);
+  for (const type of ["mouseenter", "focus"]) {
+    button.addEventListener(type, () => previewRoute(board, move.destination));
+  }
+  for (const type of ["mouseleave", "blur"]) {
+    button.addEventListener(type, () => previewRoute(board, null));
+  }
+  button.addEventListener("click", () => commitChoice(snapshot, move));
+  return button;
 }
 
 function renderTurnDice() {
@@ -1048,7 +1221,7 @@ function renderTurnDice() {
   turnDice.setAttribute("aria-label", `Rolled ${gameState.dice.join(" and ")}; ${left} ${left === 1 ? "die" : "dice"} left to use`);
 }
 
-function renderTurnGuide(legalMoves, canAct) {
+function renderTurnGuide(legalMoves, canAct, previews) {
   const player = currentPlayer();
   const busy = actionLocked || replayInProgress || diceInMotion;
   const moving = gameState.phase === "move";
@@ -1057,11 +1230,11 @@ function renderTurnGuide(legalMoves, canAct) {
   turnGuideTitle.textContent = finished ? `${playerName(gameState.winnerUid)} brings the last marble Home!`
     : replayInProgress ? "Replaying the last move"
     : diceInMotion ? "Rolling…" : !canAct ? `Waiting for ${player.name}`
-    : moving ? selectedMarbleId ? "Choose where it goes" : "Choose a marble"
+    : moving ? selectedMarbleId ? "Move marble " + gameState.pieces[selectedMarbleId].number : "Choose a marble"
     : opening ? "Opening roll" : "Roll dice";
   turnGuideCopy.textContent = finished || busy ? ""
     : moving && canAct
-    ? selectedMarbleId ? "Pick a highlighted space or a move below. Badges show the die each move uses." : "Pick a ringed marble to see where it can go."
+    ? selectedMarbleId ? "Choose a space or a move below. × marks a capture." : "Pick a ringed marble to see where it can go."
     : opening ? (gameState.opening.round > 1 ? "Tied players roll again." : "Everyone rolls once. Highest total starts.") : "";
   renderTurnDice();
   rollButton.hidden = moving || finished;
@@ -1089,20 +1262,8 @@ function renderTurnGuide(legalMoves, canAct) {
     choices.append(button);
   }
   moveChoices.append(choices);
-  for (const move of legalMoves.filter(({ pieceId }) => pieceId === selectedMarbleId)) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `secondary move-choice${move.captureId ? " is-capture" : ""}`;
-    button.disabled = busy;
-    const die = document.createElement("span");
-    die.className = "move-die";
-    die.textContent = move.die;
-    die.setAttribute("aria-hidden", "true");
-    const description = `${describeMove(move)}${captureNote(move)}`;
-    button.setAttribute("aria-label", `Use die ${move.die}: ${description}`);
-    button.append(die, document.createTextNode(description));
-    button.addEventListener("click", () => runGameAction(() => moveSelectedMarble(move.destination, move.die)));
-    moveChoices.append(button);
+  for (const [move, preview] of previews) {
+    moveChoices.append(moveButton(gameState, move, preview));
   }
 }
 
@@ -1119,6 +1280,7 @@ function renderGame() {
     if (saved) savedState = gameState;
     saveStatus.textContent = finished ? "" : saved ? "Game saved" : "Storage unavailable — keep this page open to keep your game.";
   } else if (gameMode === "online") saveStatus.textContent = `Room ${onlineRoomCode}`;
+  showConnections();
   const activityKey = gameActionKey(gameState);
   if (activityKey !== lastActivityKey) {
     if (gameState.lastAction?.type === "started") activity = [];
@@ -1153,13 +1315,21 @@ function renderGame() {
     // With only one marble able to move, skip straight to choosing its destination.
     if (choices.length === 1) selectedMarbleId = choices[0].piece.id;
   }
-  const selectedMoves = selectedMarbleId ? legalMoves.filter(({ pieceId }) => pieceId === selectedMarbleId) : [];
-  const destinations = [...new Set(selectedMoves.map(({ destination }) => destination))];
+  const snapshot = gameState;
+  const groups = groupDestinations(legalMoves, selectedMarbleId);
+  const destinations = [...groups.keys()];
+  const selectedMoves = [...groups.values()].flat();
+  const previews = new Map(selectedMoves.map((move) => [move, previewMove(snapshot, move)]));
   const destinationDice = {};
   const destinationPaths = {};
-  for (const move of selectedMoves) {
-    destinationDice[move.destination] = [...new Set([...(destinationDice[move.destination] ?? []), move.die])].sort();
-    destinationPaths[move.destination] ??= move.path;
+  const destinationLabels = {};
+  for (const [id, choices] of groups) {
+    destinationDice[id] = choices.map(({ die }) => die);
+    destinationPaths[id] = choices[0].path;
+    destinationLabels[id] = choices.map((move) => {
+      const { title, detail } = previews.get(move);
+      return "Use " + move.die + ". " + title + ". " + detail;
+    }).join(" or ");
   }
 
   const openingWinner = gameState.phase === "roll" && gameState.lastAction?.type === "opening-roll";
@@ -1184,7 +1354,8 @@ function renderGame() {
     : `Waiting for ${player.name}`;
   rollButton.disabled = actionLocked || replayInProgress || diceInMotion || !canAct || !["opening-roll", "roll"].includes(gameState.phase);
   replayMoveButton.hidden = !lastTurnReplay.length;
-  replayMoveButton.textContent = gameMode === "online" ? "Replay opponent move" : "Replay last move";
+  const replaySubject = gameMode === "online" ? "opponent" : "last";
+  replayMoveButton.textContent = "Replay " + replaySubject + (lastTurnReplay.length > 1 ? " moves" : " move");
   replayMoveButton.disabled = actionLocked || replayInProgress || diceInMotion;
   const hostUid = gameMode === "online" ? onlineRoom.hostUid : gameState.hostUid;
   const isHost = gameMode === "online" ? firebaseUser.uid === hostUid : true;
@@ -1192,7 +1363,7 @@ function renderGame() {
   mainMenuButton.textContent = gameMode === "local" ? "Save & main menu" : "Main menu";
 
   endGameButton.hidden = !isHost || !["opening-roll", "roll", "move"].includes(gameState.phase);
-  endGameButton.disabled = actionLocked || replayInProgress || diceInMotion;
+  endGameButton.disabled = (gameMode === "online" && !roomReady) || actionLocked || replayInProgress || diceInMotion;
   newGameButton.hidden = gameMode === "online" && (firebaseUser.uid !== hostUid || !["finished", "ended"].includes(gameState.phase));
   newGameButton.textContent = gameMode === "online" ? "Restart game" : "New game";
   newGameButton.disabled = actionLocked || replayInProgress || diceInMotion;
@@ -1203,7 +1374,9 @@ function renderGame() {
     : statusMessage;
   const showError = /^(Action not saved|Connection lost)/.test(statusMessage);
   turnStatus.classList.toggle("game-error", showError);
-  renderTurnGuide(legalMoves, canAct);
+  if (dieChoice.open) dieChoice.close();
+  dieOptions.replaceChildren();
+  renderTurnGuide(legalMoves, canAct, previews);
 
   const selectableMarbles = busy || !canAct ? [] : movableMarbles;
   const showDestinations = !busy && canAct;
@@ -1221,8 +1394,9 @@ function renderGame() {
     destinationDice: showDestinations ? destinationDice : {},
     destinationPaths,
     captureTargetIds: showDestinations ? selectedMoves.flatMap(({ captureId }) => captureId ? [captureId] : []) : [],
-    destinationLabels: Object.fromEntries(selectedMoves.map((move) => [move.destination, `${describeMove(move)}${captureNote(move)}`])),
-    replayMove: quickMotion() && !replayInProgress ? null : replayMove,
+    destinationLabels,
+    captureDestinations: selectedMoves.filter((move) => move.captureId).map((move) => move.destination),
+    replayMove: quickMotion() ? null : replayMove,
     reducedMotion: quickMotion(),
     onMarbleSelect(marbleId) {
       if (actionLocked || replayInProgress || diceInMotion || !canControlTurn() || gameState.phase !== "move") return;
@@ -1230,19 +1404,26 @@ function renderGame() {
     },
     onDestinationSelect(destination) {
       if (actionLocked || replayInProgress || diceInMotion || !selectedMarbleId || !canControlTurn() || gameState.phase !== "move") return;
-      runGameAction(() => moveSelectedMarble(destination));
+      if (snapshot !== gameState) return;
+      const choices = groups.get(destination);
+      if (!choices?.length) return;
+      if (choices.length === 1) return commitChoice(snapshot, choices[0]);
+      dieOptions.replaceChildren(...choices.map((move) => moveButton(snapshot, move, previews.get(move))));
+      dieChoice.showModal();
     },
   });
   scheduleBotTurn();
 }
 
 async function commitOnlineGame(transition, requireTurn = true, actingUid = null, expectedKey = gameActionKey(gameState)) {
+  if (!roomReady) throw new Error(reconnectMessage);
   const staleAction = new Error("The action is stale.");
   let latestGame = null;
   try {
     await updateRoomTransaction(onlineRoomCode, (room, uid) => {
       if (!room || room.status !== "playing" || !room.game) throw new Error("The game state changed.");
       if (!room.players?.[uid]) throw new Error("You are not a member of this room.");
+      room.game = restoreGambitTurn(room.game);
       if (gameActionKey(room.game) !== expectedKey) {
         latestGame = room.game;
         throw staleAction;
@@ -1261,6 +1442,9 @@ async function commitOnlineGame(transition, requireTurn = true, actingUid = null
 
 async function runGameAction(action) {
   if (actionLocked) return;
+  const keyboardAction = document.activeElement?.matches?.(
+    "#roll-button:focus-visible, .move-choice:focus-visible, [data-hole-id]:focus-visible",
+  );
   actionLocked = true;
   moveUnlockDelayMs = 0;
   renderGame();
@@ -1283,6 +1467,12 @@ async function runGameAction(action) {
     moveUnlockDelayMs = 0;
     actionLocked = false;
     renderGame();
+    if (keyboardAction && gameState && canControlTurn() && document.activeElement === document.body) {
+      const next = gameState.phase === "move"
+        ? moveChoices.querySelector(".move-choice") ?? moveChoices.querySelector("button")
+        : rollButton;
+      next?.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -1301,13 +1491,12 @@ async function handleRoll() {
   else gameState = transition(gameState, uid);
 }
 
-async function moveSelectedMarble(destination, selectedDie = null) {
+async function moveSelectedMarble(destination, selectedDie) {
   const uid = gameMode === "online" ? firebaseUser.uid : currentPlayer().uid;
   const pieceId = selectedMarbleId;
-  // Board clicks use rolled order for shared destinations; move buttons can choose either die.
   const move = getLegalMoves(gameState, uid).find((candidate) => (
     candidate.pieceId === pieceId && candidate.destination === destination
-    && (selectedDie === null || candidate.die === selectedDie)
+    && candidate.die === selectedDie
   ));
   if (!move) throw new Error("That destination is no longer available.");
   const die = move.die;
@@ -1327,13 +1516,42 @@ async function moveSelectedMarble(destination, selectedDie = null) {
   }
 }
 
+function reviewMoves() {
+  const moves = lastTurnReplay.filter((move) => gameState.pieces[move.pieceId]
+    && HOLES_BY_ID[move.fromPositionId] && HOLES_BY_ID[move.destinationId]);
+  if (!moves.length) return;
+  const results = document.querySelector("#review-results");
+  results.replaceChildren(...moves.map((move) => {
+    const piece = gameState.pieces[move.pieceId];
+    const captured = gameState.pieces[move.captureId];
+    const result = document.createElement("li");
+    const description = move.die
+      ? describeMove({ ...move, destination: move.destinationId })
+      : destinationName(move.fromPositionId) + " → " + destinationName(move.destinationId);
+    result.textContent = playerName(piece.ownerUid) + " #" + piece.number + " · " + description
+      + (captured ? " · " + playerName(captured.ownerUid) + "'s marble returned to Base" : "");
+    return result;
+  }));
+  renderBoard(document.querySelector("#review-board"), {
+    idPrefix: "review-",
+    playerNames: Object.fromEntries(gameState.players.map(({ color, name }) => [color, name])),
+    review: moves,
+    reducedMotion: true,
+  });
+  openDialog(reviewDialog);
+}
+
+reviewDialog.addEventListener("close", scheduleBotTurn);
+
 async function replayLastTurn() {
   if (actionLocked || diceInMotion || replayInProgress || !lastTurnReplay.length) return;
+  if (quickMotion()) return reviewMoves();
   replayInProgress = true;
   selectedMarbleId = null;
   try {
     for (const replay of [...lastTurnReplay]) {
-      const durationMs = quickMotion() ? 900 : moveAnimationDuration(replay.path);
+      if (quickMotion()) break;
+      const durationMs = moveAnimationDuration(replay.path);
       pendingMoveReplay = { ...replay, durationMs, forceMotion: false };
       renderGame();
       await new Promise((resolve) => setTimeout(
@@ -1400,7 +1618,7 @@ for (const [index, checkbox] of botInputs.entries()) {
 rollButton.addEventListener("click", () => runGameAction(handleRoll));
 replayMoveButton.addEventListener("click", replayLastTurn);
 document.addEventListener("keydown", (event) => {
-  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, textarea, select, [contenteditable], dialog") || settingsDialog.open || helpDialog.open) return;
+  if (dieChoice.open || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, textarea, select, [contenteditable], dialog") || settingsDialog.open || helpDialog.open) return;
   if (gameState && !document.querySelector('[data-screen="game"]').hidden) {
     if (event.key.toLowerCase() === "r" && !rollButton.disabled && !rollButton.hidden) { event.preventDefault(); rollButton.click(); }
     if (event.key === "Escape" && selectedMarbleId) { selectedMarbleId = null; renderGame(); }
@@ -1444,7 +1662,7 @@ endGameButton.addEventListener("click", () => {
 mainMenuButton.addEventListener("click", () => {
   const active = ["opening-roll", "roll", "move"].includes(gameState?.phase);
   const warning = gameMode === "online"
-    ? "Return to the main menu? Your seat will remain in the online game."
+    ? "Return to the main menu? Your seat will remain in room " + onlineRoomCode + ". Rejoin from this browser." + (firebaseUser.uid === onlineRoom.hostUid ? " NPC turns pause while you are away." : "")
     : "Return to the main menu? Your local game is saved on this browser.";
   if (actionLocked || replayInProgress || diceInMotion) return;
   if (active && gameMode === "online" && !confirm(warning)) return;
@@ -1496,12 +1714,17 @@ async function initializeOnlinePlay() {
   if (requestedCode) roomCodeInput.value = requestedCode;
   try {
     firebaseUser = await signIn();
+    const storedCode = readStored(storage, resumeKey());
+    if (/^[A-HJ-NP-Z2-9]{6}$/.test(storedCode ?? "")) {
+      lastRoom = storedCode;
+      checkResume();
+    }
     setOnlineBusy(false);
     onlineStatus.textContent = "Online rooms ready";
     onlineStatus.dataset.state = "ready";
     if (requestedCode && !/^[A-HJ-NP-Z2-9]{6}$/.test(requestedCode)) {
       homeError.textContent = "That invite code is invalid.";
-    } else if (requestedCode && roomWatchToken === initialWatchToken) await watchRoom(requestedCode);
+    } else if (requestedCode && roomWatchToken === initialWatchToken) watchRoom(requestedCode);
   } catch {
     onlineStatus.textContent = "Online unavailable · Local play is ready";
     onlineStatus.dataset.state = "offline";
@@ -1511,4 +1734,7 @@ async function initializeOnlinePlay() {
 }
 
 retryOnlineButton.addEventListener("click", initializeOnlinePlay);
+window.addEventListener("focus", () => {
+  if (!onlineRoomCode && !document.querySelector('[data-screen="home"]').hidden) checkResume();
+});
 initializeOnlinePlay();

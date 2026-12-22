@@ -2,6 +2,17 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "presence": {
+      "$code": {
+        ".read": "auth !== null && root.child('rooms').child($code).child('players').child(auth.uid).exists()",
+        "$uid": {
+          "$connection": {
+            ".write": "auth !== null && auth.uid === $uid && (!newData.exists() || root.child('rooms').child($code).child('players').child(auth.uid).exists())",
+            ".validate": "newData.val() === true"
+          }
+        }
+      }
+    },
     "rooms": {
       "$code": {
         ".read": "auth !== null && $code.matches(/^[A-HJ-NP-Z2-9]{6}$/)",

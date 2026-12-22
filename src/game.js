@@ -325,6 +325,7 @@ export function gameActionKey(state) {
     state?.phase ?? null,
     state?.turnUid ?? null,
     state?.remainingDice ?? null,
+    state?.stats?.[state.turnUid]?.rolls ?? 0,
     state?.lastAction ?? null,
   ]);
 }
@@ -389,6 +390,8 @@ export function getLegalMoves(state, uid) {
       }
 
       if (piece.positionId === CENTER_SHORTCUT.id) {
+        // A bonus roll replaces lastAction, so it starts a fresh opportunity to exit.
+        if (state.lastAction?.kind === "enter-gambit" && state.lastAction.pieceId === piece.id) continue;
         moves.push(...gambitExitMoves(state, piece, die, occupied));
         continue;
       }
@@ -403,6 +406,15 @@ export function getLegalMoves(state, uid) {
   }
 
   return moves;
+}
+
+// Older clients could save a turn whose only remaining option was an immediate exit.
+export function restoreGambitTurn(state) {
+  if (state?.phase !== "move" || state.lastAction?.kind !== "enter-gambit"
+    || state.remainingDice?.length !== 1 || ![1, 6].includes(state.remainingDice[0])
+    || state.pieces?.[state.lastAction.pieceId]?.positionId !== CENTER_SHORTCUT.id
+    || getLegalMoves(state, state.turnUid).length) return state;
+  return finishTurn(copy(state), readDice(state.dice).doubles);
 }
 
 export function applyRoll(state, uid, dice) {

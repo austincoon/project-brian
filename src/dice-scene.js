@@ -203,8 +203,15 @@ export function throwDice(container, values, onSettled, settled = false) {
   const stop = () => {
     done = true;
     cancelAnimationFrame(animationFrame);
+    renderer.domElement.removeEventListener("webglcontextlost", lostContext);
     document.removeEventListener("visibilitychange", skipWhenHidden);
   };
+  // The roll was decided before rendering. Release input even if the GPU disappears.
+  function lostContext() {
+    if (done) return;
+    stop();
+    onSettled([...values], false);
+  }
   const finish = () => {
     if (done) return;
     stop();
@@ -229,6 +236,7 @@ export function throwDice(container, values, onSettled, settled = false) {
   };
   if (settled || document.hidden) finish();
   else {
+    renderer.domElement.addEventListener("webglcontextlost", lostContext);
     document.addEventListener("visibilitychange", skipWhenHidden);
     animationFrame = requestAnimationFrame(frame);
   }

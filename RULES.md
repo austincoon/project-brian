@@ -91,7 +91,7 @@ A turn therefore always ends with exactly one of these outcomes:
 - Only one marble may occupy the Gambit.
 - If the player's own marble occupies it, another of their marbles cannot enter.
 - If an opponent occupies it, an exact landing captures that marble and returns it to Base.
-- On a later turn, a marble may leave the Gambit only with a die showing 1 or 6.
+- A marble cannot leave the Gambit on the roll it entered. Use any remaining die on another marble if possible. On a later roll (including a bonus roll for doubles), a 1 or 6 can take it out.
 - Leaving consumes that die and places the marble on any one of the four corner access positions; it does not continue farther with that die.
 - Normal blocking and capture rules apply while leaving the Gambit.
 - Using the Gambit does not remove the requirement to reach the player's own Home entrance before entering Home.

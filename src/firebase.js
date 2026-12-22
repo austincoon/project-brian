@@ -1,3 +1,5 @@
+import { trackPresence, watchSnapshots } from "./room.js";
+
 const firebaseConfig = {
   apiKey: "AIzaSyCCnvp4RXFjQxCxGvsSZYJ8lo-iAbXRK4Q",
   authDomain: "aggravation-game.firebaseapp.com",
@@ -45,6 +47,7 @@ async function services() {
   ]).then(([appApi, authApi]) => {
     const app = appApi.initializeApp(firebaseConfig);
     return {
+      app,
       auth: authApi.getAuth(app),
       authApi,
     };
@@ -66,7 +69,7 @@ async function databaseRequest(path, options = {}) {
   throw new Error(body?.error ?? `Firebase request failed (${response.status}).`);
 }
 
-async function readRoom(code) {
+export async function readRoom(code) {
   const response = await databaseRequest(`rooms/${normalizeCode(code)}`);
   return response.json();
 }
@@ -143,7 +146,9 @@ export async function joinRoom(code, name) {
   const normalizedCode = normalizeCode(code);
   const playerName = normalizeName(name);
   const user = await signIn();
-  if (!(await readRoom(normalizedCode))) throw new Error("That room does not exist.");
+  const existing = await readRoom(normalizedCode);
+  if (!existing) throw new Error("That room does not exist.");
+  if (existing.players?.[user.uid]) return { code: normalizedCode, room: existing };
 
   let rejection = "The room changed while you were joining. Please try again.";
   const result = await runRestTransaction(`rooms/${normalizedCode}`, (room) => {
@@ -151,12 +156,9 @@ export async function joinRoom(code, name) {
       rejection = "That room does not exist.";
       return undefined;
     }
+    if (room.players?.[user.uid]) return undefined;
     if (room.status !== "waiting") {
       rejection = "That game has already started.";
-      return undefined;
-    }
-    if (room.players?.[user.uid]) {
-      rejection = "This browser is already seated in that room.";
       return undefined;
     }
 
@@ -189,41 +191,28 @@ export async function joinRoom(code, name) {
     };
   });
 
-  if (!result.committed) throw new Error(rejection);
+  if (!result.committed && !result.value?.players?.[user.uid]) throw new Error(rejection);
   return { code: normalizedCode, room: result.value };
 }
 
-export async function subscribeToRoom(code, onRoom, onError) {
-  if (typeof onRoom !== "function") throw new TypeError("A room callback is required.");
+export function subscribeToRoom(code, onRoom, onError) {
   const normalizedCode = normalizeCode(code);
+  return watchSnapshots({
+    open: async () => new EventSource(await databaseUrl("rooms/" + normalizedCode)),
+    read: () => readRoom(normalizedCode),
+    receive: onRoom,
+    offline: onError,
+  });
+}
+
+export function subscribeToPresence(code, uid, update) {
   let stopped = false;
-  let source;
-  let refreshing = false;
-
-  const refresh = async () => {
-    if (stopped || refreshing) return;
-    refreshing = true;
-    try {
-      const room = await readRoom(normalizedCode);
-      if (!stopped) onRoom(room);
-    } catch (error) {
-      if (!stopped) onError?.(error);
-    } finally {
-      refreshing = false;
-    }
-  };
-
-  await refresh();
-  source = new EventSource(await databaseUrl(`rooms/${normalizedCode}`));
-  source.addEventListener("put", refresh);
-  source.addEventListener("patch", refresh);
-  source.addEventListener("cancel", () => onError?.(new Error("Room access was canceled.")));
-  source.addEventListener("auth_revoked", () => onError?.(new Error("Room authentication expired. Refresh the page.")));
-  source.onerror = () => onError?.(new Error("The room connection was interrupted."));
-  return () => {
-    stopped = true;
-    source.close();
-  };
+  let cleanup;
+  Promise.all([services(), import("https://www.gstatic.com/firebasejs/" + SDK_VERSION + "/firebase-database.js")])
+    .then(([{ app }, api]) => {
+      if (!stopped) cleanup = trackPresence(api, api.getDatabase(app), normalizeCode(code), uid, update);
+    }).catch(() => { if (!stopped) update(null); });
+  return () => { stopped = true; cleanup?.(); };
 }
 
 export async function updateRoomTransaction(code, updater) {

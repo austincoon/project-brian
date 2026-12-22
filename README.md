@@ -49,6 +49,46 @@ Anonymous authentication is stored in local browser data, so refreshes and norma
 
 To test multiple players on one computer, use different browsers or separate browser profiles. Windows in the same browser profile intentionally share one identity.
 
+## Release C — board and motion
+
+The default board uses a walnut surround, maple inlay and recessed holes. Match the Base and scoreboard symbols to follow players in any theme. Red uses a diamond, blue a circle, green a triangle and yellow a square. A dashed ring marks a movable marble, white corners mark the current selection, an open diamond marks a destination and a × marks a capture.
+
+Quick Play and the operating system's reduced-motion setting both use still dice. In either mode, choose Replay in Game options to see the numbered paths and results for the last recorded moves. Choose Done to return to play. If the 3D renderer fails, rolls continue with static dice for that page session.
+
+Run `node --test` for the dependency-free checks. With Node 24 and jsdom on NODE_PATH as described in the optional integration setup below, run `node scripts/check-motion.mjs` to exercise system reduced motion, static replay and a simulated WebGL failure offline.
+
+## Release B — choosing a move
+
+Select a marble to see its routes. Hover over a move or focus it with Tab to emphasize the route. A × marks a capture. Pick a destination with the pointer or use Enter or Space. If different dice reach the same space, choose the die to spend or cancel with Escape. The move list also lets you spend a specific die directly.
+
+Each option previews the remaining die and legal follow-up, a blocked die, a bonus roll, the next player or a win. Numbers prefixed with # identify playable marbles. These previews do not update the game or its save.
+
+On small screens use the full-size move buttons when targets are close together. Open **Game options** for replay, save and menu controls. **Recent activity** lists previous actions.
+
+## Release A — online recovery and Gambit rules
+
+- Use **Resume online game** on the same browser profile to reopen the last active room. Its code or original invitation also works. A returning player keeps their name and seat. Local saves are independent. Clearing browser identity data can prevent recovery.
+- While reconnecting, turn controls pause until a fresh room snapshot arrives. The host runs NPC turns, so keep the host in the game. A disconnected player keeps their turn. There is no automatic reassignment or skip.
+- The presence indicator reports a disconnect for previously connected players. Older clients and players who have not yet connected may appear unconfirmed. Each tab registers separately.
+- A marble must wait for a new roll to leave the Gambit. A doubles bonus qualifies.
+
+### Rollout
+
+Publish the updated `database.rules.json` in Firebase Realtime Database before deploying the site. The new `presence` branch is separate from room data. Without the rules, other players' connection indicators are unavailable. Refresh open game tabs together to avoid mixing old and new move rules.
+
+### Optional integration check
+
+Run `node --test` for the dependency-free suite. For the separate multiplayer check, start an isolated Firebase Realtime Database emulator on 127.0.0.1 port 9185. The check writes the rules and test rooms to its `demo-brian` namespace. From the repository root in PowerShell with Node 24, run
+
+```powershell
+$testDir = Join-Path $env:TEMP 'brian-a-test'
+npm.cmd install --prefix $testDir --ignore-scripts firebase@12.17.1 eventsource@4 jsdom@26
+$env:NODE_PATH = Join-Path $testDir 'node_modules'
+node scripts/check-recovery.mjs
+```
+
+This uses a simulated host DOM and two additional Firebase identities. It exercises room creation, presence, rejection of nonmembers, seat recovery, a host reconnect during a bot turn and end-game cleanup. Anonymous login is mocked. No production credentials are needed.
+
 ## Current milestone
 
 Milestones 9 through 11 synchronize the complete game through Firebase transactions, secure active room writes, restore games after refresh, and let the host restart a finished game. Local pass-and-play remains available from the home screen.
